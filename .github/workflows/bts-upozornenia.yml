@@ -1,0 +1,69 @@
+name: BTS upozornenia
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+jobs:
+  kontrola:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/cache@v4
+        with:
+          path: videne.json
+          key: videne-${{ github.run_id }}
+          restore-keys: videne-
+      - name: Skontroluj prílety
+        env:
+          TEMA: ${{ secrets.NTFY_TEMA }}
+          TEST: ${{ github.event_name == 'workflow_dispatch' }}
+        run: |
+          cat > s.py <<'PY'
+          import json, os, sys, time, urllib.request
+
+          # Lietadlá so zaujímavým sfarbením: dopĺňaj registrácie
+          SFARBENIA = {"OM-XXX": "popis sfarbenia"}
+          # Bežné typy, na ktoré NEchceš upozornenie
+          BEZNE = {"B737", "B738", "B739", "B38M", "B39M", "A319", "A320", "A321", "A20N", "A21N"}
+
+          def posli(text):
+              urllib.request.urlopen(urllib.request.Request(
+                  "https://ntfy.sh/" + os.environ["TEMA"], data=text.encode()), timeout=15)
+
+          def dovod(a):
+              d = []
+              if a.get("r") in SFARBENIA: d.append(SFARBENIA[a["r"]])
+              if a.get("dbFlags", 0) & 1: d.append("vojenské")
+              if a.get("dbFlags", 0) & 2: d.append("zaujímavé")
+              if a.get("category") in ("A3", "A4", "A5") and a.get("t") and a["t"] not in BEZNE:
+                  d.append("netradičný typ")
+              return ", ".join(d)
+
+          def prilieta(a):
+              alt = a.get("alt_baro")
+              if alt == "ground": return a.get("dst", 99) < 3
+              return isinstance(alt, (int, float)) and alt < 6000 and a.get("baro_rate", 0) < -300
+
+          if os.environ.get("TEST") == "true":
+              posli("Test: upozornenia z BTS fungujú")
+
+          for base in ("https://api.airplanes.live/v2", "https://api.adsb.lol/v2"):
+              try:
+                  req = urllib.request.Request(base + "/point/48.1702/17.2127/15",
+                                               headers={"User-Agent": "bts-upozornenia"})
+                  data = json.load(urllib.request.urlopen(req, timeout=20)).get("ac") or []
+                  break
+              except (OSError, ValueError) as e:
+                  print("Zdroj zlyhal:", base, e)
+          else:
+              sys.exit("Žiadny zdroj neodpovedá")
+
+          try: videne = json.load(open("videne.json"))
+          except (OSError, ValueError): videne = {}
+          for a in data:
+              d = dovod(a)
+              if d and prilieta(a) and time.time() - videne.get(a["hex"], 0) > 43200:
+                  posli(f"Prílet BTS: {a.get('r','?')} {a.get('t','?')} {a.get('flight','').strip()} ({d})")
+                  videne[a["hex"]] = time.time()
+          json.dump(videne, open("videne.json", "w"))
+          PY
+          python3 s.py
